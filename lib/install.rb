@@ -133,8 +133,19 @@ class Installer
     end
   end
 
+  def preview(options)
+    themes = YAML.safe_load(File.read(File.join(__dir__, 'endfield.yaml')))
+    dark = themes.fetch('endfield_dark_pingfang')
+    params = options.merge('dark' => dark, 'light' => dark.merge(themes.fetch('endfield_light_pingfang')))
+    IO.popen(['/usr/bin/osascript', '-l', 'JavaScript', File.join(__dir__, 'preview.js'),
+              JSON.generate(params)], 'w', err: File::NULL, out: File::NULL)
+  rescue SystemCallError
+    nil
+  end
+
   def changes(options)
     data = File.read(File.join(__dir__, 'endfield.yaml'))
+    data.gsub!(/^(  (?:label_|comment_)?font_point:) \d+$/) { "#{$1} #{options.fetch('font_size')}" }
     themes = YAML.safe_load(data)
     @colors = MODES.fetch(options['mode'])
     patch = { 'style/color_scheme' => @colors.first, 'style/color_scheme_dark' => @colors.last }
@@ -220,6 +231,9 @@ class Installer
     mode = MODES.key(cfg.fetch('style', {}).values_at('color_scheme', 'color_scheme_dark'))
     stacked = cfg.dig('preset_color_schemes', 'endfield_dark', 'candidate_list_layout') == 'stacked'
     options = installed ? installed.dup : { 'mode' => mode || '深色', 'layout' => stacked ? '纵排' : '横排', 'font' => '鸿蒙黑体' }
+    old_size = cfg.dig('preset_color_schemes', 'endfield_dark', 'font_point') if installed
+    options['font_size'] = (options['font_size'] || old_size || 16).to_i.clamp(12, 22)
+    installed = installed.merge('font_size' => options['font_size']) if installed
     @schemas = schemas
     @enabled = config('default').fetch('schema_list', []).map { |s| s['schema'] }
     choices = { nil => '沿用原方案列表' }
@@ -235,10 +249,11 @@ class Installer
     info << '按 Enter 安装，安装后可调整设置。' unless installed
     fields = {
       '1' => ['font', %w[鸿蒙黑体 苹方]],
-      '2' => ['mode', MODES.keys],
-      '3' => ['layout', %w[横排 纵排]]
+      '2' => ['font_size', (12..22).to_a],
+      '3' => ['mode', MODES.keys],
+      '4' => ['layout', %w[横排 纵排]]
     }
-    fields['5'] = ['comments', notes.keys] unless reason
+    fields['6'] = ['comments', notes.keys] unless reason
     info << '已有终末地主题，卸载将恢复接管前的版本。' if !installed && mode
     info << reason if reason
     loop do
@@ -252,27 +267,33 @@ class Installer
       dirty = installed && options.any? { |key, value| installed[key] != value }
       rows = {
         '1' => ['字体', options['font']],
-        '2' => ['主题配色', options['mode']],
-        '3' => ['候选排列', options['layout']],
-        '4' => ['输入方案', scheme],
-        '5' => ['拼音注释', reason ? '不可用' : comment]
+        '2' => ['调整字号', "#{options['font_size']} pt"],
+        '3' => ['主题配色', options['mode']],
+        '4' => ['候选排列', options['layout']],
+        '5' => ['输入方案', scheme],
+        '6' => ['拼音注释', reason ? '不可用' : comment]
       }
       rows['i'] = '安装并应用' unless installed
       rows['u'] = '卸载并恢复接管前设置'
       rows['q'] = dirty ? '保存并退出 *' : '退出'
-      disabled = installed ? (reason ? ['5'] : []) : %w[1 2 3 4 5 u]
+      disabled = installed ? (reason ? ['6'] : []) : %w[1 2 3 4 5 6 u]
       focus = @terminal.menu(title, rows, current: focus, info: info, main: true,
                              disabled: disabled, dirty: dirty)
       if fields.key?(focus)
         field, values = fields.fetch(focus)
         labels = field == 'comments' ? notes.values : values
+        if field == 'font_size'
+          labels = values.map { |n| "#{n} pt" }
+          sample = options.merge('comments' => !reason && comment == '开启')
+        end
         selected = @terminal.menu(title, rows, current: focus, info: info, main: true,
-                                  edit: labels, position: values.index(options[field]), disabled: disabled)
+                                  edit: labels, position: values.index(options[field]), disabled: disabled,
+                                  preview: field == 'font_size' ? -> { preview(sample) } : nil)
         options[field] = values.fetch(selected) unless selected.nil?
         next
       end
       case focus
-      when '4' then options['schema'] = select('输入方案  /  置于列表首位，保留其他方案', choices, options['schema'])
+      when '5' then options['schema'] = select('输入方案  /  置于列表首位，保留其他方案', choices, options['schema'])
       when 'i', 'q'
         if focus == 'q' && !dirty
           @terminal.close

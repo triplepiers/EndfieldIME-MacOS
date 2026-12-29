@@ -8,7 +8,7 @@ class Terminal
   SIGNAL = "\e[1;38;5;226m"
   BAR = "\e[1;38;5;232;48;5;226m"
 
-  SECTIONS = { '1' => '外观', '4' => '输入', 'i' => '操作', 'u' => '操作' }.freeze
+  SECTIONS = { '1' => '外观', '5' => '输入', 'i' => '操作', 'u' => '操作' }.freeze
 
   def initialize(&reader)
     @reader = reader
@@ -23,7 +23,7 @@ class Terminal
   end
 
   def menu(title, items, current: nil, info: [], main: false, edit: nil, position: nil,
-           disabled: [], dirty: false)
+           disabled: [], dirty: false, preview: nil)
     keys = items.keys - disabled
     unless @interactive
       if edit
@@ -45,10 +45,21 @@ class Terminal
 
     print "\e[?1049h\e[?25l" unless @open
     @open = true
+    last = nil
+    panel = preview&.call
     index = keys.index(current) || 0
     input = +''
     $stdin.raw do
       loop do
+        if panel && last != position
+          begin
+            panel.syswrite(edit[position].to_i.chr)
+            last = position
+          rescue SystemCallError
+            panel.close
+            panel = nil
+          end
+        end
         size = $stdout.winsize
         draw(title, items, items.keys.index(keys[index]), input, info, main, edit && edit[position], disabled, dirty)
         until IO.select([$stdin], nil, nil, 0.2)
@@ -62,7 +73,9 @@ class Terminal
           when :back then return nil
           when :enter then return position
           when :left, :right
-            position = (position + (key == :left ? -1 : 1)) % edit.size
+            target = position + (key == :left ? -1 : 1)
+            position = preview ? target.clamp(0, edit.size - 1) : target % edit.size
+          when 'r' then position = edit.index('16 pt') if preview
           end
           next
         end
@@ -81,6 +94,8 @@ class Terminal
         end
       end
     end
+  ensure
+    panel&.close
   end
 
   private
@@ -137,6 +152,7 @@ class Terminal
     info = info.take(rows - 10)
     count = rows - info.size - 8
     sections = main && count >= items.size + SECTIONS.values.uniq.size
+    sizing = main && items.keys[index] == '2' && editing
     first = [[index - count / 2, items.size - count].min, 0].max
     frame = +"#{BASE}\e[H\e[2J"
     line = lambda do |row, style, text, pad = false|
@@ -168,12 +184,20 @@ class Terminal
         name, value = label
         heading = prefix + name + ' ' * (8 - name.length * 2)
         span = [16, width - 19].min
-        note = key == '5' && width >= 57 ? '   仅支持「雾凇拼音」' : ''
+        note = ''
+        if main
+          note = '   查看底部实时预览' if key == '2' && width >= 54
+          note = '   仅支持「雾凇拼音」' if key == '6' && width >= 56
+        end
         if active && editing
           line.call(row, '', heading + ' ')
-          frame << BAR << " ←#{fit(editing, span, center: true)}→ " << BASE << DIM << note
+          back = sizing && editing == '12 pt' ? "\e[38;5;244m" : ''
+          forward = sizing && editing == '22 pt' ? "\e[38;5;244m" : ''
+          frame << BAR << ' ' << back << '←' << BAR << fit(editing, span, center: true)
+          frame << forward << '→ ' << BASE << DIM << note
         else
-          line.call(row, style, "#{heading} 【#{fit(value, span, center: true)}】#{note}", active)
+          line.call(row, style, "#{heading} 【#{fit(value, span, center: true)}】", active)
+          frame << "\e[#{row};#{left + 35}H" << BASE << DIM << note unless note.empty?
         end
       else
         line.call(row, style, prefix + label, active)
@@ -181,7 +205,11 @@ class Terminal
       row += 1
     end
     line.call(rows - 3, DIM, '─' * width)
-    if editing
+    if sizing
+      hint = width >= 40 ? '← → 调整  R 默认  Enter 选定  Esc 取消' : '←→ ±1  R 16  Enter ✓  Esc ✗'
+      line.call(rows - 2, '', hint)
+      line.call(rows - 1, SIGNAL, "[ EDIT ]  #{editing}  ·  默认 16 pt  ·  12–22 pt")
+    elsif editing
       line.call(rows - 2, '', '← → 切换  Enter 选定  Esc 取消')
       line.call(rows - 1, SIGNAL, "[ EDIT ]  #{editing}")
     else
